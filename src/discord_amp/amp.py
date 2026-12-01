@@ -8,7 +8,7 @@ import urllib.request
 from .model import Fault
 
 READ = {("ADSModule", "GetInstanceStatuses"), ("Core", "GetStatus")}
-ALLOWED = READ | {("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
+ALLOWED = READ | {("Core", "UpdateApplication"), ("Core", "CurrentSessionHasPermission"), ("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -16,9 +16,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def update_routes():
+    from .member_site import update_instances
+    from .update_targets import route
+    return {route(game) for game in update_instances()}
+
+
 class Session:
     def __init__(self, suffix, password):
-        if suffix not in {"", current().child_route}:
+        if suffix not in {"", current().child_route} | update_routes():
             raise Fault("invalid_request")
         self.base, self.password, self.token = current().amp_origin + suffix, password, ""
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -28,6 +34,11 @@ class Session:
             raise Fault("unsupported_command")
         if method == "StartInstance" and (self.base != current().amp_origin or body != {"InstanceName": (current().selected)}):
             raise Fault("unsupported_command")
+        update_bases={current().amp_origin + r for r in update_routes() | {current().child_route}}
+        if method == "UpdateApplication" and (self.base not in update_bases or body != {}):
+            raise Fault("unsupported_command")
+        if method == "CurrentSessionHasPermission" and (self.base not in update_bases or body != {"PermissionNode":"Core.AppManagement.UpdateApplication"}):
+            raise Fault("unsupported_command")
         if method == "Start" and (self.base != current().amp_origin + current().child_route or body != {}):
             raise Fault("unsupported_command")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -36,7 +47,7 @@ class Session:
         request = urllib.request.Request(self.base + "/API/" + module + "/" + method,
                                          json.dumps(body).encode(), headers, method="POST")
         try:
-            if method in {"StartInstance", "Start"}:
+            if method in {"StartInstance", "Start", "UpdateApplication"}:
                 if authorize is None:
                     raise Fault("guard_unknown")
                 authorize()
@@ -97,6 +108,7 @@ class AMP:
         self.ads = Session("", password)
         self.child = Session(current().child_route, password)
         self.lock = threading.Lock()
+        self.extra_sessions = {}
 
     def _status(self):
         with self.lock:
@@ -120,6 +132,19 @@ class AMP:
                 raise Fault("amp_unknown")
             return {"controller": True, "state": {0: "stopped", 5: "starting", 7: "starting", 10: "starting", 20: "ready", 30: "starting"}.get(state, "unknown")}
 
+    def member_metric(self):
+        with self.lock:
+            data = self.child.read('Core','GetStatus')
+            if not isinstance(data,dict) or type(data.get('State')) is not int:
+                return 'unknown',None
+            state = {20:'ready',0:'stopped'}.get(data['State'],'unknown')
+            users = (data.get('Metrics') or {}).get('Active Users') or {}
+            value, capacity = users.get('RawValue'), users.get('MaxValue')
+            if (state != 'ready' or type(value) is not int or type(capacity) is not int
+                    or not 0 <= value <= capacity <= 10000):
+                return state,None
+            return state,value
+
     async def status(self):
         return await asyncio.to_thread(self._status)
 
@@ -136,3 +161,34 @@ class AMP:
 
     async def start_application(self, permit_send):
         await asyncio.to_thread(self._start, False, permit_send)
+
+    def update_session(self, game):
+        from .update_targets import route
+        if game=='enshrouded':
+            return self.child
+        if game not in self.extra_sessions:
+            self.extra_sessions[game]=Session(route(game),self.child.password)
+        return self.extra_sessions[game]
+
+    def game_status(self,game):
+        with self.lock:
+            value=self.update_session(game).read('Core','GetStatus')
+            state=value.get('State') if isinstance(value,dict) else None
+            return {0:'stopped',20:'ready'}.get(state,'unknown') if type(state) is int else 'unknown'
+
+    def update_permission(self, game='enshrouded'):
+        with self.lock:
+            session=self.update_session(game)
+            session.login()
+            return session.call('Core','CurrentSessionHasPermission',{'PermissionNode':'Core.AppManagement.UpdateApplication'}) is True
+
+    def _update_application(self, permit, game='enshrouded'):
+        with self.lock:
+            session=self.update_session(game)
+            session.login()
+            reply = session.call('Core','UpdateApplication',{},authorize=permit)
+            if not isinstance(reply,dict) or reply.get('Status') is not True:
+                raise Fault('amp_unknown')
+
+    async def update_application(self, permit, game='enshrouded'):
+        await asyncio.to_thread(self._update_application,permit,game)

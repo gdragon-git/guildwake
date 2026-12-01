@@ -272,7 +272,7 @@ class Collector:
         snap['end'] = self.now()
         return snap
 
-    def verdict(self):
+    def verdict(self, project=None):
         began = self.now()
         for attempt in range(MAX_SCAN_PAIRS):
             first, second = self.scan(), self.scan()
@@ -289,5 +289,5 @@ class Collector:
             # mutation intent. Never ignore a missing PID, merge scans, reuse a
             # permissive cache or retry busy/unclassified/static failures.
             if value.state != 'unknown' or not turnover_only(first, second):
-                return value
+                return project(value, second) if project is not None else value
         return value

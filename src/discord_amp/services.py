@@ -5,6 +5,7 @@ import json
 import re
 import time
 from .guard import Verdict
+from . import member_evidence, member_requests, member_site
 from .model import decode, Fault, StartBlocked, Request, STATES
 from .wire import close_writer, http_request, rpc
 from .config import current
@@ -20,6 +21,20 @@ class BrokerClient:
                 or type(value['controller']) is not bool or value['state'] not in STATES):
             raise Fault('broker_rejected')
         return value
+
+    async def member(self):
+        raw = await http_request(self.path, self.token, '/v2/member', {})
+        if raw.pop('sibling_id',None) != member_site.sibling():
+            raw['sibling']='hidden'
+        return member_evidence.validate_sample(raw)
+
+    async def latest(self, key, actor, payload, game='enshrouded'):
+        path = '/v2/latest-run' if payload is not None else '/v2/latest-lookup'
+        return await http_request(self.path,self.token,path,{'id':key,'user':actor,**({'game':game} if game!='enshrouded' else {}),**(payload or {})})
+
+    async def member_dry(self, identity, expires, record):
+        path = '/v2/dry-record' if record else '/v2/dry-lookup'
+        return await http_request(self.path, self.token, path, {'id':identity,'expires':expires})
 
     async def start(self, identity, user):
         value = await http_request(self.path, self.token, '/v1/start', {'id': identity, 'user': user, 'at': time.time()})
@@ -55,12 +70,72 @@ async def observer_call(path, uid=0):
 
 
 async def observer_handler(collector, message):
+    if set(message)=={'operation','game'} and message['operation'] in ('game_facts','recovery_ready'):
+        from .update_targets import binding
+        game=message['game']
+        root=binding(game)[2]
+        if message['operation']=='recovery_ready':
+            from .member_recovery import ready
+            return {'ready':await asyncio.to_thread(ready,game)}
+        verdict=await asyncio.to_thread(collector.verdict)
+        builds=await asyncio.to_thread(member_evidence.steam_builds,root,game)
+        return {'builds':builds,'maintenance':'clear' if verdict.covered and verdict.state=='clear' and not verdict.selected_active else 'unknown'}
+    if message == {'operation':'recovery_ready'}:
+        from .member_recovery import ready
+        return {'ready':await asyncio.to_thread(ready)}
+    if message == {'operation': 'member_facts'}:
+        def summary(verdict, snapshot):
+            if not verdict.covered or verdict.state == 'unknown':
+                return 'unknown', 'unknown'
+            sibling = member_site.sibling()
+            rows = snapshot['rows'].values()
+            active = any(row['instances'] == (sibling,) and not row['management'] and row['application_activity'] for row in rows)
+            maintenance = any(row.get('maintenance') for row in rows)
+            return ('activity' if active else 'idle'), ('active' if maintenance else 'clear')
+        stamp = int(time.time())
+        value = await asyncio.to_thread(collector.verdict, summary)
+        sibling, maintenance = value if isinstance(value, tuple) else ('unknown', 'unknown')
+        builds = await asyncio.to_thread(member_evidence.steam_builds, member_site.root())
+        return {'at': stamp, 'sibling_id':member_site.sibling(), 'sibling': sibling if member_site.sibling() else 'hidden',
+                'maintenance': maintenance, 'builds': builds}
     if message != {'operation': 'observe'}:
         raise Fault('unsupported_command')
     return (await asyncio.to_thread(collector.verdict)).public()
 
 
 async def controller_handler(controller, message):
+    if set(message)=={'operation','request','game','catalog'} and message['operation']=='game_view':
+        from .target_views import open_view
+        return await open_view(controller,Request.parse(message['request']),message['game'],message['catalog'])
+    if set(message)=={'operation','request','verb','ref','game','view'} and message['operation']=='members':
+        return await member_requests.handle(controller,Request.parse(message['request']),message['verb'],message['ref'],message['game'],message['view'])
+    if set(message) in ({'operation','request','status','ref','catalog'},{'operation','request','status','ref','catalog','game'}) and message['operation']=='latest_decision':
+        from .latest_decision import decide
+        return await decide(controller,Request.parse(message['request']),message)
+    if set(message)=={'operation','request'} and message['operation']=='latest_access':
+        req = Request.parse(message['request'])
+        req.authorize()
+        if req.user != member_site.owner() or req.action != 'status':
+            raise Fault('not_authorized')
+        return await http_request(controller.broker.path,controller.broker.token,'/v2/latest-access',{})
+    if set(message)=={'operation','request','catalog'} and message['operation']=='member_catalog':
+        from .member_catalog import compare
+        request=Request.parse(message['request'])
+        request.authorize()
+        job=controller.store.get(request.id)
+        sample=controller.member_sample
+        if (request.action!='status' or not member_site.use_catalog() or not job or job['action']!='status'
+                or job['user']!=request.user or job['state']!='complete' or not sample
+                or not 0 <= time.time()-sample['at'] <= 10):
+            raise Fault('request_expired')
+        evidence=compare(sample['builds'],message['catalog'],int(time.time()))
+        if evidence and 'catalog_build' in evidence:
+            controller.member_catalog=message['catalog']
+        else:
+            controller.member_catalog=None
+        return {'builds':evidence}
+    if set(message)=={'operation','request','verb','ref'} and message['operation']=='members':
+        return await member_requests.handle(controller, Request.parse(message['request']), message['verb'], message['ref'])
     if set(message) not in ({'operation', 'request'}, {'operation', 'request', 'job'}):
         raise Fault('invalid_request')
     request = Request.parse(message['request'])
@@ -82,7 +157,7 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                     raise Fault('invalid_request')
                 lines = head.decode('ascii').split('\r\n')
                 method, path, version = lines[0].split(' ')
-                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start'}:
+                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup', '/v2/latest-access', '/v2/latest-run', '/v2/latest-lookup', '/v2/game-facts'}:
                     raise Fault('unsupported_command')
                 headers = {}
                 for line in lines[1:]:
@@ -103,6 +178,36 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                 body = decode(await reader.readexactly(int(headers['content-length'])))
                 if path == '/v1/status' and body == {}:
                     value = await broker.status()
+                elif path == '/v2/member' and body == {}:
+                    metric_reader = broker.backend.member_metric
+                    facts, metric = await asyncio.gather(
+                        rpc('/run/discord-amp-observer/observer.sock', {'operation':'member_facts'}, 0, timeout=2),
+                        asyncio.to_thread(metric_reader), return_exceptions=True)
+                    if not isinstance(facts, dict):
+                        facts = {'at':int(time.time()),'sibling_id':member_site.sibling(),'sibling':'unknown' if member_site.sibling() else 'hidden',
+                                 'maintenance':'unknown','builds':None}
+                    state, players = metric if isinstance(metric,tuple) else ('unknown',None)
+                    value = {**facts,'players':players,'amp_state':state}
+                elif path=='/v2/game-facts' and set(body)=={'game','access'} and type(body['access']) is bool:
+                    from .latest_host import facts,check_access
+                    from .update_targets import binding
+                    game=body['game']
+                    binding(game)
+                    observed=await facts(game)
+                    value={'game':game,'builds':observed['builds'],'state':
+                           'no game activity observed' if observed['maintenance']=='clear' else 'unverified'}
+                    if body['access']:
+                        value['access']=await check_access(broker,game)
+                        if value['access']=='available':
+                            value['state']=await asyncio.to_thread(broker.backend.game_status,game)
+                elif path == '/v2/latest-access' and body == {}:
+                    from .latest_host import check_access
+                    value = {'access':await check_access(broker)}
+                elif path in ('/v2/latest-run','/v2/latest-lookup'):
+                    from .latest_host import run
+                    value = await run(broker,body,path=='/v2/latest-run')
+                elif path in ('/v2/dry-record','/v2/dry-lookup'):
+                    value = member_requests.dry_receipt(broker.store, body, path == '/v2/dry-record')
                 elif (path == '/v1/start' and set(body) == {'id', 'user', 'at'}
                       and type(body['at']) in {int, float} and abs(time.time() - body['at']) <= 60):
                     value = await broker.start(body['id'], body['user'])
