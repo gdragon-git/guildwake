@@ -18,6 +18,12 @@ def setup(store):
     with store.transaction():
         for sql in TABLES:
             store.db.execute(sql)
+        # Older versions keyed requests by observed builds. Preserve lookup and followers.
+        pending = store.db.execute("SELECT id FROM member_updates WHERE candidate!='simulation' AND state='pending' ORDER BY seen,id").fetchall()
+        if len(pending)>1:
+            for (old,) in pending[1:]:
+                store.db.execute('INSERT OR IGNORE INTO member_followers SELECT ?,actor FROM member_followers WHERE job=?',(pending[0][0],old))
+                store.db.execute("UPDATE member_updates SET state='joined' WHERE id=?",(old,))
 
 
 def expired(store, now):
@@ -59,7 +65,7 @@ async def handle(control, req, verb, ref):
         if not evidence or not 0 <= now-evidence['at'] <= 10:
             raise Fault('request_expired')
         b = compare(evidence['builds'], getattr(control,'member_catalog',None), now)
-        if not b or not b['candidate'] or ref != f'{b["installed"]}/{b["candidate"]}' or not 0 <= now-b['source_at'] <= 300:
+        if not b or not b['candidate'] or ref not in ('latest',f'{b["installed"]}/{b["candidate"]}') or not 0 <= now-b['source_at'] <= 300:
             raise Fault('request_expired')
     with store.transaction():
         expired(store,now)
@@ -73,7 +79,10 @@ async def handle(control, req, verb, ref):
             return {'items':items[:8],'next':str(offset+8) if len(items)>8 else ''}
         if verb in ('request','preview'):
             candidate, installed, seen = (str(b['candidate']),str(b['installed']),b['source_at']) if evidence else (DRY,'fixture',now)
-            row=db.execute("SELECT * FROM member_updates WHERE candidate=? AND installed=? AND state='pending'",(candidate,installed)).fetchone()
+            if evidence:
+                row=db.execute("SELECT * FROM member_updates WHERE candidate!='simulation' AND state IN ('pending','approved','dispatching','updating','uncertain') ORDER BY seen,id LIMIT 1").fetchone()
+            else:
+                row=db.execute("SELECT * FROM member_updates WHERE candidate=? AND installed=? AND state='pending'",(candidate,installed)).fetchone()
             if row is None and evidence:
                 row=db.execute("SELECT * FROM member_updates WHERE candidate=? AND installed=? AND state='declined' AND expires>? ORDER BY seen DESC LIMIT 1",(candidate,installed,now)).fetchone()
             notify=False
@@ -116,6 +125,9 @@ async def handle(control, req, verb, ref):
         with store.transaction():
             db.execute("UPDATE member_updates SET state=? WHERE id=? AND state IN ('approved','uncertain')",(state,ref))
             row=db.execute('SELECT * FROM member_updates WHERE id=?',(ref,)).fetchone()
+    if verb=='lookup' and row[1]!=DRY and row[5] in ('approved','dispatching','updating','uncertain'):
+        from .latest_decision import recover
+        return await recover(control,ref,site.owner(),None)
     return {'item':project(row)}
 
 

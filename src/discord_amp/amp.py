@@ -8,7 +8,7 @@ import urllib.request
 from .model import Fault
 
 READ = {("ADSModule", "GetInstanceStatuses"), ("Core", "GetStatus")}
-ALLOWED = READ | {("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
+ALLOWED = READ | {("Core", "UpdateApplication"), ("Core", "CurrentSessionHasPermission"), ("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -28,7 +28,9 @@ class Session:
             raise Fault("unsupported_command")
         if method == "StartInstance" and (self.base != current().amp_origin or body != {"InstanceName": (current().selected)}):
             raise Fault("unsupported_command")
-        if method == "Start" and (self.base != current().amp_origin + current().child_route or body != {}):
+        if method == "CurrentSessionHasPermission" and (self.base != current().amp_origin + current().child_route or body != {"PermissionNode":"Core.AppManagement.UpdateApplication"}):
+            raise Fault("unsupported_command")
+        if method in {"Start","UpdateApplication"} and (self.base != current().amp_origin + current().child_route or body != {}):
             raise Fault("unsupported_command")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:
@@ -36,7 +38,7 @@ class Session:
         request = urllib.request.Request(self.base + "/API/" + module + "/" + method,
                                          json.dumps(body).encode(), headers, method="POST")
         try:
-            if method in {"StartInstance", "Start"}:
+            if method in {"StartInstance", "Start", "UpdateApplication"}:
                 if authorize is None:
                     raise Fault("guard_unknown")
                 authorize()
@@ -149,3 +151,18 @@ class AMP:
 
     async def start_application(self, permit_send):
         await asyncio.to_thread(self._start, False, permit_send)
+
+    def update_permission(self):
+        with self.lock:
+            self.child.login()
+            return self.child.call('Core','CurrentSessionHasPermission',{'PermissionNode':'Core.AppManagement.UpdateApplication'}) is True
+
+    def _update_application(self, permit):
+        with self.lock:
+            self.child.login()
+            reply = self.child.call('Core','UpdateApplication',{},authorize=permit)
+            if not isinstance(reply,dict) or reply.get('Status') is not True:
+                raise Fault('amp_unknown')
+
+    async def update_application(self, permit):
+        await asyncio.to_thread(self._update_application,permit)

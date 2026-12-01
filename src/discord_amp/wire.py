@@ -99,7 +99,7 @@ async def serve_unix(path, allowed_uid, handler, mode=0o660):
 
 
 async def http_request(socket_path, token, path, body):
-    if path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup'}:
+    if path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup', '/v2/latest-access', '/v2/latest-run', '/v2/latest-lookup'}:
         raise Fault('unsupported_command')
     try:
         async with asyncio.timeout(30):

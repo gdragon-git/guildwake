@@ -72,7 +72,7 @@ def validate_sample(s):
     return s
 
 
-def describe(result, name, sibling):
+def describe(result, name, sibling, owner=False):
     status = result.get('status', {})
     if status.get('amp_available') is not True:
         return f'{name}: status unavailable. Host and game state are unknown. Try /server status again.'
@@ -99,7 +99,14 @@ def describe(result, name, sibling):
         lines.append(f'{sibling}: {activity} (host observer). Connected players: unverified.')
     lines.append(f'Maintenance (host observer): {sample["maintenance"]}.')
     b = sample['builds']
-    if b and 'catalog_build' in b:
+    if not owner:
+        if b and b['candidate']:
+            lines.append('A server update is available. If you have trouble joining, you can request an update.')
+        elif b and b.get('catalog_build') == b['installed']:
+            lines.append('The server matches the latest checked release.')
+        else:
+            lines.append('Game update status unverified.')
+    elif b and 'catalog_build' in b:
         lines.append(f'Windows dedicated server, public branch: installed {b["installed"]}, SteamCMD mirror {b["catalog_build"]} (checked <t:{b["source_at"]}:R>, published <t:{b["published"]}:R>).')
     elif b and b['candidate']:
         lines.append(f'Steam lists a pending dedicated-server build: {b["installed"]} to {b["candidate"]} (public branch, <t:{b["source_at"]}:R>).')

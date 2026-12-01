@@ -84,7 +84,15 @@ def build_client(token, socket_path, controller_uid):
                             result['member']={**sample,'builds':reply['builds']}
                         except Fault:
                             pass
-                text = member_evidence.describe(result, member_site.title(), member_site.sibling_title())
+                text = member_evidence.describe(result, member_site.title(), member_site.sibling_title(),req.user==member_site.owner())
+                if req.user==member_site.owner() and member_site.use_catalog() and (result.get('member') or {}).get('builds'):
+                    try:
+                        access=await rpc(socket_path,{'operation':'latest_access','request':message['request']},controller_uid)
+                        result['access']=access.get('access')
+                    except Fault:
+                        pass
+                    if result['member']['builds'].get('candidate'):
+                        text+='\n'+member_ui.owner_plan(result.get('access'))
                 view = member_ui.controls(client,socket_path,controller_uid,result,req.user==member_site.owner())
                 await interaction.edit_original_response(content=f'{text}\nJob {job}',view=view)
             else:

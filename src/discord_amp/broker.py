@@ -40,7 +40,8 @@ class Broker:
                 return {"id": identity, "code": old["code"]}
             if not self.enabled():
                 raise Fault("mutations_disabled")
-            if self.store.unresolved():
+            from .latest_host import busy
+            if busy(self.store) or self.store.unresolved():
                 raise Fault("review_required")
             last = self.store.latest_mutation()
             if last is not None and self.store.clock() - last < 60:

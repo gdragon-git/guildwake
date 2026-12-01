@@ -28,6 +28,10 @@ class BrokerClient:
             raw['sibling']='hidden'
         return member_evidence.validate_sample(raw)
 
+    async def latest(self, key, actor, payload):
+        path = '/v2/latest-run' if payload is not None else '/v2/latest-lookup'
+        return await http_request(self.path,self.token,path,{'id':key,'user':actor,**(payload or {})})
+
     async def member_dry(self, identity, expires, record):
         path = '/v2/dry-record' if record else '/v2/dry-lookup'
         return await http_request(self.path, self.token, path, {'id':identity,'expires':expires})
@@ -66,6 +70,9 @@ async def observer_call(path, uid=0):
 
 
 async def observer_handler(collector, message):
+    if message == {'operation':'recovery_ready'}:
+        from .member_recovery import ready
+        return {'ready':await asyncio.to_thread(ready)}
     if message == {'operation': 'member_facts'}:
         def summary(verdict, snapshot):
             if not verdict.covered or verdict.state == 'unknown':
@@ -87,6 +94,15 @@ async def observer_handler(collector, message):
 
 
 async def controller_handler(controller, message):
+    if set(message)=={'operation','request','status','ref','catalog'} and message['operation']=='latest_decision':
+        from .latest_decision import decide
+        return await decide(controller,Request.parse(message['request']),message)
+    if set(message)=={'operation','request'} and message['operation']=='latest_access':
+        req = Request.parse(message['request'])
+        req.authorize()
+        if req.user != member_site.owner() or req.action != 'status':
+            raise Fault('not_authorized')
+        return await http_request(controller.broker.path,controller.broker.token,'/v2/latest-access',{})
     if set(message)=={'operation','request','catalog'} and message['operation']=='member_catalog':
         from .member_catalog import compare
         request=Request.parse(message['request'])
@@ -126,7 +142,7 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                     raise Fault('invalid_request')
                 lines = head.decode('ascii').split('\r\n')
                 method, path, version = lines[0].split(' ')
-                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup'}:
+                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup', '/v2/latest-access', '/v2/latest-run', '/v2/latest-lookup'}:
                     raise Fault('unsupported_command')
                 headers = {}
                 for line in lines[1:]:
@@ -157,6 +173,12 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                                  'maintenance':'unknown','builds':None}
                     state, players = metric if isinstance(metric,tuple) else ('unknown',None)
                     value = {**facts,'players':players,'amp_state':state}
+                elif path == '/v2/latest-access' and body == {}:
+                    from .latest_host import check_access
+                    value = {'access':await check_access(broker)}
+                elif path in ('/v2/latest-run','/v2/latest-lookup'):
+                    from .latest_host import run
+                    value = await run(broker,body,path=='/v2/latest-run')
                 elif path in ('/v2/dry-record','/v2/dry-lookup'):
                     value = member_requests.dry_receipt(broker.store, body, path == '/v2/dry-record')
                 elif (path == '/v1/start' and set(body) == {'id', 'user', 'at'}

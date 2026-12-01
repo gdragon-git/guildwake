@@ -6,6 +6,36 @@ from .model import Request, Fault
 from .wire import rpc
 
 
+def owner_plan(access):
+    plan = (f'Approve one attempt to install the latest Enshrouded Windows server release on the public branch for {site.title()}. '
+            'A newer release may arrive before AMP downloads it. The game must already be stopped. '
+            'The host checks other activity and a matching recovery copy, then runs the configured AMP update. The game stays stopped.')
+    if access != 'available':
+        reason = {'permission_required':'The AMP service account needs Update Application for this instance.',
+                  'disabled':'Host mutations are disabled.'}.get(access,'The host update capability could not be verified.')
+        return plan+' '+reason
+    return plan
+
+
+def outcome(state,owner):
+    messages = {'pending':'Waiting for the server owner to decide.', 'approved':'Approved. Checking the host.',
+                'current':'The server already has the latest checked release.', 'updated':'The server update was verified.',
+                'updating':'The update is in progress.', 'dispatching':'The host is checking the update outcome.',
+                'declined':'The owner declined this update.', 'expired':'The request expired.',
+                'joined':'This request was joined to another request for this server.',
+                'uncertain':'The update outcome is unconfirmed. The owner can check it.',
+                'simulated':'Dry run complete. One test receipt was recorded.'}
+    blocked = {'permission_required':'The AMP service account lacks Update Application for this instance.',
+               'backup_required':'A current, verified recovery copy is required.',
+               'busy':'The host could not confirm the maintenance window was clear.',
+               'game_active':'The game must be stopped before updating.',
+               'disabled':'Host mutations are disabled.',
+               'evidence_unavailable':'The host could not verify the release channel.'}
+    if state in blocked:
+        return ('Update blocked. '+blocked[state]) if owner else 'The update could not start. The owner can review it.'
+    return messages.get(state,'Check the request again.')
+
+
 def controls(client, socket_path, controller_uid, result, is_owner):
     import discord
     view=discord.ui.View(timeout=300)
@@ -25,7 +55,13 @@ def controls(client, socket_path, controller_uid, result, is_owner):
             async def call(action,key):
                 return await rpc(socket_path,{'operation':'members','request':{**asdict(req),'roles':roles},'verb':action,'ref':key},controller_uid)
             try:
-                reply=await call(verb,ref)
+                if verb=='latest_decision':
+                    from .member_catalog import Catalog
+                    evidence = await Catalog().get()
+                    reply = await rpc(socket_path,{'operation':verb,'request':{**asdict(req),'roles':roles},
+                                      'status':result['job'],'ref':ref,'catalog':evidence},controller_uid)
+                else:
+                    reply=await call(verb,ref)
                 if reply.get('notify'):
                     key=reply['item']['id']
                     try:
@@ -43,7 +79,7 @@ def controls(client, socket_path, controller_uid, result, is_owner):
                 await interaction.edit_original_response(content=text,view=next_view)
             except (Fault,OSError,TimeoutError) as exc:
                 text={'request_expired':'The evidence or decision expired. Run /server status again.',
-                      'unqualified_update':'This updater cannot bind an approved build. Execution is disabled.'}.get(getattr(exc,'code',''),'The request could not be confirmed. Use Update requests to check its outcome.')
+                      'unqualified_update':'Open a fresh status to review the latest release.'}.get(getattr(exc,'code',''),'The request could not be confirmed. Use Update requests to check its outcome.')
                 await interaction.edit_original_response(content=text,view=None)
         item.callback=clicked
         return item
@@ -54,29 +90,28 @@ def controls(client, socket_path, controller_uid, result, is_owner):
             rows=reply['items']
             lines=['Update requests' if rows else 'No update requests to show.']
             for row in rows:
-                title='Dry run' if row['candidate']=='simulation' else f'Build {row["candidate"]}'
-                lines.append(f'{title} | {row["state"]} | {row["id"][:8]}')
+                title='Dry run' if row['candidate']=='simulation' else 'Server update'
+                lines.append(f'{title} | {outcome(row["state"],owner)} | {row["id"][:8]}')
                 next_view.add_item(button(f'{title} | {row["id"][:8]}','lookup',row['id']))
             if reply.get('next'):
                 next_view.add_item(button('More requests','list',reply['next']))
             return next_view,'\n'.join(lines)
         row=reply['item']
         dry=row['candidate']=='simulation'
-        lines=[f'{site.title()} | {"DRY RUN" if dry else "Update review"} | {row["state"]}',f'Request {row["id"]}']
+        lines=[f'{site.title()} | {"Dry run" if dry else "Server update"}',outcome(row['state'],owner)]
         if dry:
-            lines.append('Synthetic candidate on the test branch. Approving records one test receipt on the host. No game stop, backup, update or restart.')
-        else:
-            lines.append(f'Windows dedicated server, public branch. {"SteamCMD mirror build comparison" if row["source"]=="catalog" else "Steam manifest"}: build {row["installed"]} to {row["candidate"]}, observed <t:{row["seen"]}:R>. AMP cannot pin that build. Automatic execution is disabled.')
+            lines.append('Approving this dry run records one test receipt. The game stays as it is.')
+        elif owner and row['state']=='pending':
+            lines.append(owner_plan(result.get('access')))
         if owner and row['notice']!='none':
             notice={'sent':'delivered','failed':'unavailable','attempted':'delivery unconfirmed','uncertain':'delivery unconfirmed'}
             lines.append(f'Owner notification: {notice.get(row["notice"],"unverified")}.')
-        if row['source']=='catalog':
-            lines.append(f'Catalogue branch publication: <t:{row["published"]}:f>.')
         if row['state']=='pending':
-            lines.append(f'Decision expires <t:{row["expires"]}:R>.')
             if owner:
                 if dry:
                     next_view.add_item(button('Approve dry run','approve',row['id']))
+                elif result.get('access')=='available':
+                    next_view.add_item(button('Approve and run','latest_decision',row['id']))
                 next_view.add_item(button('Decline','decline',row['id']))
         lines.append('To check later, open /server status and select Update requests.')
         return next_view,'\n'.join(lines)
@@ -84,7 +119,10 @@ def controls(client, socket_path, controller_uid, result, is_owner):
     sample=result.get('member') or {}
     b=sample.get('builds')
     if b and b['candidate']:
-        view.add_item(button('Review update' if is_owner else 'Request update','request',f'{b["installed"]}/{b["candidate"]}'))
+        if is_owner and result.get('access')=='available':
+            view.add_item(button('Approve and run','latest_decision'))
+        else:
+            view.add_item(button('Review update' if is_owner else 'Request update','request','latest'))
     view.add_item(button('Update requests','list'))
     if is_owner:
         view.add_item(button('Preview dry run','preview'))

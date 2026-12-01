@@ -62,7 +62,9 @@ class Controller:
                 if self.running["action"] == "wake" and request.action == "start":
                     raise Fault("host_busy")
                 return {"job": self.running["id"], "code": "working"}
-            if self.store.unresolved():
+            from .latest_decision import busy
+            member_requests.setup(self.store)
+            if busy(self.store) or self.store.unresolved():
                 raise Fault("review_required")
             before = self.store.latest_mutation()
             if before is not None and self.store.clock() - before < 60:
