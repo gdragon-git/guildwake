@@ -32,9 +32,11 @@ def controls(client, socket_path, controller_uid, result, is_owner):
                         target=await client.fetch_user(int(site.owner()))
                         if str(target.id)!=site.owner() or target.bot:
                             raise ValueError('owner_destination')
-                        await target.send('A game update was requested. Open /server status in the configured server channel and select **Update requests**.',allowed_mentions=discord.AllowedMentions.none())
-                    except (discord.DiscordException,OSError,ValueError):
+                        await target.send('A game update was requested. Open /server status in the configured server channel and select **Update requests**.',allowed_mentions=discord.AllowedMentions.none(),nonce=key.replace('-','')[:24])
+                    except (discord.Forbidden,discord.NotFound,ValueError):
                         await call('notice_failed',key)
+                    except (discord.DiscordException,OSError):
+                        await call('notice_uncertain',key)
                     else:
                         await call('notice_sent',key)
                 next_view,text=request_view(reply,req.user==site.owner())
@@ -65,6 +67,9 @@ def controls(client, socket_path, controller_uid, result, is_owner):
             lines.append('Synthetic candidate on the test branch. Approving records one test receipt on the host. No game stop, backup, update or restart.')
         else:
             lines.append(f'Windows dedicated server, public branch. {"SteamCMD mirror build comparison" if row["source"]=="catalog" else "Steam manifest"}: build {row["installed"]} to {row["candidate"]}, observed <t:{row["seen"]}:R>. AMP cannot pin that build. Automatic execution is disabled.')
+        if owner and row['notice']!='none':
+            notice={'sent':'delivered','failed':'unavailable','attempted':'delivery unconfirmed','uncertain':'delivery unconfirmed'}
+            lines.append(f'Owner notification: {notice.get(row["notice"],"unverified")}.')
         if row['source']=='catalog':
             lines.append(f'Catalogue branch publication: <t:{row["published"]}:f>.')
         if row['state']=='pending':

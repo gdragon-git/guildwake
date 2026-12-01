@@ -1,6 +1,7 @@
 """Optional on-demand read of one public SteamCMD mirror record (Discord frontend)."""
 import asyncio
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 import json
 import re
 import time
@@ -51,7 +52,7 @@ class Catalog:
             if time.monotonic() >= self.until:
                 try:
                     self.value=await asyncio.to_thread(read_public)
-                except (OSError,TypeError,ValueError,KeyError,OverflowError):
+                except (HTTPException,OSError,TypeError,ValueError,KeyError,OverflowError,AttributeError):
                     self.value=None
                 self.until=time.monotonic()+15
             return self.value

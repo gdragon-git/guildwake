@@ -35,7 +35,7 @@ async def handle(control, req, verb, ref):
     if req.action != 'status' or not isinstance(verb,str) or not isinstance(ref,str) or len(ref)>100:
         raise Fault('invalid_request')
     owner = req.user == site.owner()
-    if verb not in ('list','request','preview','approve','decline','lookup','notice_sent','notice_failed'):
+    if verb not in ('list','request','preview','approve','decline','lookup','notice_sent','notice_failed','notice_uncertain'):
         raise Fault('invalid_request')
     if verb in ('preview','approve','decline') and not owner:
         raise Fault('not_authorized')
