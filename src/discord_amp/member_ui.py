@@ -8,6 +8,16 @@ from .wire import rpc
 
 
 _catalogs = {}
+_game_states = {
+    'ready': 'AMP reports the game running.',
+    'stopped': 'AMP reports the game stopped.',
+    'starting': 'AMP reports the game starting.',
+    'stopping': 'AMP reports the game stopping.',
+    'restarting': 'AMP reports the game restarting.',
+    'maintenance': 'AMP maintenance is in progress.',
+    'controller_stopped': 'AMP reports the instance controller stopped.',
+    'no_activity': 'The host observer saw no game activity. AMP game state is unverified.',
+}
 
 
 def owner_plan(access,game='enshrouded'):
@@ -77,7 +87,8 @@ def controls(client, socket_path, controller_uid, result, is_owner):
                     availability=('A server update is available.' if builds.get('candidate') else
                                   'The server matches the latest checked release.' if builds.get('catalog_build') else
                                   'The latest release could not be verified.')
-                    text=f'{targets.title(ref)} | Game state: {page["state"]}. {availability}'
+                    status = _game_states.get(page['state'], 'AMP game state is unverified.')
+                    text = f'{targets.title(ref)} | {status} {availability}'
                     if owner and builds.get('candidate'):
                         text+=f'\nInstalled {builds["installed"]}. Latest checked {builds["candidate"]}. '+owner_plan(page.get('access'),ref)
                     await interaction.edit_original_response(content=text,view=controls(client,socket_path,controller_uid,page,owner))

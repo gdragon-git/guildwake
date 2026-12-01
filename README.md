@@ -3,8 +3,9 @@
 **Wake your game night from Discord.**
 
 An always-on Pi or Linux machine lets a Discord role check a sleeping AMP host,
-wake it, and start Enshrouded through a restricted broker. The bot never receives
-general SSH or AMP administrator access.
+wake it, and start Enshrouded through a restricted broker. Members can check
+configured game status and request updates for the owner to review. The bot
+never receives general SSH or AMP administrator access.
 
 **Experimental source alpha â€” 0.1.0a2.** This configurable candidate has portable
 and synthetic local tests. Independent installation, Linux service deployment,
@@ -15,7 +16,7 @@ Review the setup and limits before operating it. No automatic installer is suppl
 
 | Command | Behavior |
 | --- | --- |
-| `/server status` â†’ configured host | Private status; never wakes. |
+| `/server status` for the configured host | Private status for Enshrouded and any configured ARK: Survival Ascended or Project Zomboid games. Select a named game from the reply. This command never wakes the host. |
 | `/server wake` â†’ configured host | Wake if needed; verify authenticated AMP without starting a game. |
 | `/game start` â†’ `enshrouded` | Wake if needed, start the allowed game once and check AMP/LAN readiness. |
 
@@ -25,6 +26,23 @@ Status has a 10-second per-person cooldown; wake/start share a 60-second host
 cooldown. On mobile, tap the offered host/game choice. Replies are private.
 If a request fails or is unknown, keep its Job ID and inspect that outcome;
 do not repeatedly submit commands. Query readiness does not prove a player joined.
+
+## Game status and updates
+
+Standard members and the owner can read AMP-verified status for the configured
+games. The named game views distinguish a stopped game, a stopped AMP instance
+controller, transitions and maintenance. If AMP cannot verify status, the
+reply identifies any available host-observer evidence and marks the game state
+as unverified. An AMP running state describes the application. End-to-end
+joinability requires a player-side check.
+
+The AMP service account needs authenticated status access. For the optional
+ARK and Project Zomboid instances, grant instance-scoped **Manage** in ADS so
+the account can access each configured child. Status remains available when
+host mutations are disabled. **Update Application** is required for update
+execution. Owners review and approve one update attempt in Guildwake's private
+request controls. See [member operations](docs/member-operations.md) for game
+bindings, eligible releases and recovery requirements.
 
 ## Architecture
 
@@ -37,7 +55,7 @@ flowchart LR
   T --> H[Loopback AMP broker]
   O[Read-only local observer] --> H
   H --> A[Limited AMP account]
-  A --> E[Allowed Enshrouded instance]
+  A --> E[Configured AMP game instances]
 ```
 
 The observer requires complete AMP inventory/process coverage. Another running
@@ -71,9 +89,10 @@ qualification. The renderer refuses to overwrite an existing output directory.
 [security reporting](SECURITY.md), [contributing](CONTRIBUTING.md),
 [third-party inventory](THIRD_PARTY.md) and [provenance](PROVENANCE.md).
 
-Scope is one Linux/systemd AMP host and one allowed Enshrouded instance, with
-complete other-instance observation. No bot stop/restart/sleep, arbitrary shell/
-console, automatic idle sleep, mandatory web UI or multi-host scheduler.
+Scope is one Linux/systemd AMP host with complete instance observation.
+The start action targets the configured Enshrouded instance. The status and
+update views also support optional ARK: Survival Ascended and Project Zomboid
+instances.
 
 Apache-2.0. Copyright 2026 gdragon-git. AMP remains a separately licensed external
 prerequisite. Guildwake does not bundle AMP, game binaries or private credentials.

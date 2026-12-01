@@ -5,7 +5,7 @@ import json
 import re
 import time
 from .guard import Verdict
-from . import member_evidence, member_requests, member_site
+from . import game_status, member_evidence, member_requests, member_site
 from .model import decode, Fault, StartBlocked, Request, STATES
 from .wire import close_writer, http_request, rpc
 from .config import current
@@ -193,13 +193,17 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                     from .update_targets import binding
                     game=body['game']
                     binding(game)
-                    observed=await facts(game)
-                    value={'game':game,'builds':observed['builds'],'state':
-                           'no game activity observed' if observed['maintenance']=='clear' else 'unverified'}
+                    try:
+                        builds = (await facts(game))["builds"]
+                    except Fault:
+                        builds = None
+                    value = {"game": game, "builds": builds}
                     if body['access']:
                         value['access']=await check_access(broker,game)
-                        if value['access']=='available':
-                            value['state']=await asyncio.to_thread(broker.backend.game_status,game)
+                    status = await game_status.sample(broker, game)
+                    # Preserve the legacy observer label for older Controllers.
+                    value["state"] = "no game activity observed" if status["state"] == "no_activity" else status["state"]
+                    value["state_at"] = status["at"]
                 elif path == '/v2/latest-access' and body == {}:
                     from .latest_host import check_access
                     value = {'access':await check_access(broker)}

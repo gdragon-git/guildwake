@@ -1,5 +1,6 @@
 """Read-only, expiring server-specific Discord views."""
 from . import member_site, update_targets as targets
+from . import game_status
 from .member_catalog import compare
 from .model import Fault
 from .wire import http_request
@@ -13,6 +14,7 @@ async def open_view(control, req, game, catalog):
     info=await http_request(control.broker.path,control.broker.token,'/v2/game-facts',
                             {'game':game,'access':req.user==member_site.owner()})
     if info.get('game')!=game:raise Fault('broker_rejected')
+    state = game_status.view_state(info, game)
     now=int(control.store.clock())
     builds=compare(info['builds'],targets.catalogue(game,catalog) if catalog else None,now)
     with control.store.transaction():
@@ -21,7 +23,7 @@ async def open_view(control, req, game, catalog):
         db.execute('INSERT OR IGNORE INTO game_views VALUES(?,?,?,?,?,?)',
                    (req.id,game,req.user,now,(builds or {}).get('installed'),(builds or {}).get('candidate')))
         view=read(control,req,req.id,game)
-    return {'job':req.id,'game':game,'access':info.get('access'),'state':info.get('state','unknown'),
+    return {'job':req.id,'game':game,'access':info.get('access'),'state':state,
             'member':{'builds':builds},'candidate':view[2]}
 
 
