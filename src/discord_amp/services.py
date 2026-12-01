@@ -28,9 +28,9 @@ class BrokerClient:
             raw['sibling']='hidden'
         return member_evidence.validate_sample(raw)
 
-    async def latest(self, key, actor, payload):
+    async def latest(self, key, actor, payload, game='enshrouded'):
         path = '/v2/latest-run' if payload is not None else '/v2/latest-lookup'
-        return await http_request(self.path,self.token,path,{'id':key,'user':actor,**(payload or {})})
+        return await http_request(self.path,self.token,path,{'id':key,'user':actor,**({'game':game} if game!='enshrouded' else {}),**(payload or {})})
 
     async def member_dry(self, identity, expires, record):
         path = '/v2/dry-record' if record else '/v2/dry-lookup'
@@ -70,6 +70,16 @@ async def observer_call(path, uid=0):
 
 
 async def observer_handler(collector, message):
+    if set(message)=={'operation','game'} and message['operation'] in ('game_facts','recovery_ready'):
+        from .update_targets import binding
+        game=message['game']
+        root=binding(game)[2]
+        if message['operation']=='recovery_ready':
+            from .member_recovery import ready
+            return {'ready':await asyncio.to_thread(ready,game)}
+        verdict=await asyncio.to_thread(collector.verdict)
+        builds=await asyncio.to_thread(member_evidence.steam_builds,root,game)
+        return {'builds':builds,'maintenance':'clear' if verdict.covered and verdict.state=='clear' and not verdict.selected_active else 'unknown'}
     if message == {'operation':'recovery_ready'}:
         from .member_recovery import ready
         return {'ready':await asyncio.to_thread(ready)}
@@ -94,7 +104,12 @@ async def observer_handler(collector, message):
 
 
 async def controller_handler(controller, message):
-    if set(message)=={'operation','request','status','ref','catalog'} and message['operation']=='latest_decision':
+    if set(message)=={'operation','request','game','catalog'} and message['operation']=='game_view':
+        from .target_views import open_view
+        return await open_view(controller,Request.parse(message['request']),message['game'],message['catalog'])
+    if set(message)=={'operation','request','verb','ref','game','view'} and message['operation']=='members':
+        return await member_requests.handle(controller,Request.parse(message['request']),message['verb'],message['ref'],message['game'],message['view'])
+    if set(message) in ({'operation','request','status','ref','catalog'},{'operation','request','status','ref','catalog','game'}) and message['operation']=='latest_decision':
         from .latest_decision import decide
         return await decide(controller,Request.parse(message['request']),message)
     if set(message)=={'operation','request'} and message['operation']=='latest_access':
@@ -142,7 +157,7 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                     raise Fault('invalid_request')
                 lines = head.decode('ascii').split('\r\n')
                 method, path, version = lines[0].split(' ')
-                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup', '/v2/latest-access', '/v2/latest-run', '/v2/latest-lookup'}:
+                if method != 'POST' or version != 'HTTP/1.1' or path not in {'/v1/status', '/v1/start', '/v2/member', '/v2/dry-record', '/v2/dry-lookup', '/v2/latest-access', '/v2/latest-run', '/v2/latest-lookup', '/v2/game-facts'}:
                     raise Fault('unsupported_command')
                 headers = {}
                 for line in lines[1:]:
@@ -173,6 +188,18 @@ async def broker_http(broker, token, host='127.0.0.1', port=18081):
                                  'maintenance':'unknown','builds':None}
                     state, players = metric if isinstance(metric,tuple) else ('unknown',None)
                     value = {**facts,'players':players,'amp_state':state}
+                elif path=='/v2/game-facts' and set(body)=={'game','access'} and type(body['access']) is bool:
+                    from .latest_host import facts,check_access
+                    from .update_targets import binding
+                    game=body['game']
+                    binding(game)
+                    observed=await facts(game)
+                    value={'game':game,'builds':observed['builds'],'state':
+                           'no game activity observed' if observed['maintenance']=='clear' else 'unverified'}
+                    if body['access']:
+                        value['access']=await check_access(broker,game)
+                        if value['access']=='available':
+                            value['state']=await asyncio.to_thread(broker.backend.game_status,game)
                 elif path == '/v2/latest-access' and body == {}:
                     from .latest_host import check_access
                     value = {'access':await check_access(broker)}

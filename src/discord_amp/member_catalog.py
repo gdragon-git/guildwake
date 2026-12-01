@@ -15,9 +15,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def read_public():
+def read_public(game='enshrouded'):
+    from .update_targets import RECIPES
+    recipe=RECIPES.get(game)
+    app_id=recipe.app if recipe else '2278520'
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    request = urllib.request.Request(URL, headers={'Accept':'application/json','User-Agent':'Guildwake member status'})
+    request = urllib.request.Request(URL if not recipe else URL.rsplit('/',1)[0]+'/'+app_id, headers={'Accept':'application/json','User-Agent':'Guildwake member status'})
     with opener.open(request,timeout=2.5) as reply:
         fetched = int(time.time())
         date = int(parsedate_to_datetime(reply.headers['Date']).timestamp())
@@ -27,22 +30,27 @@ def read_public():
         if len(raw)>131072:
             return None
     body=json.loads(raw)
-    app=body['data']['2278520']
+    app=body['data'][app_id]
     common=app['common']
-    depot=app['depots']['2278521']
-    if (body['status']!='success' or common['gameid']!='2278520' or common['type']!='Tool'
-            or common['oslist']!='windows' or depot['config']['oslist']!='windows'
-            or not depot.get('manifests',{}).get('public')):
+    platform=recipe.platform if recipe else 'windows'
+    depots=recipe.depots if recipe else ('2278521',)
+    if (body['status']!='success' or common['gameid']!=app_id or common['type']!='Tool'
+            or platform not in common['oslist'].split(',')):
         return None
+    for depot_id in depots:
+        depot=app['depots'][depot_id]
+        if (depot.get('config',{}).get('oslist',platform)!=platform or not depot.get('manifests',{}).get('public')):
+            return None
     branch=app['depots']['branches']['public']
     build=branch['buildid']
     if not isinstance(build,str) or not re.fullmatch('[1-9][0-9]{0,15}',build):
         return None
-    return {'build':int(build),'checked':min(fetched,date),'published':int(branch['timeupdated'])}
+    return {**({'game':game} if recipe else {}),'build':int(build),'checked':min(fetched,date),'published':int(branch['timeupdated'])}
 
 
 class Catalog:
-    def __init__(self):
+    def __init__(self,game=None):
+        self.game=game
         self.lock=asyncio.Lock()
         self.until=0
         self.value=None
@@ -51,7 +59,7 @@ class Catalog:
         async with self.lock:
             if time.monotonic() >= self.until:
                 try:
-                    self.value=await asyncio.to_thread(read_public)
+                    self.value=await asyncio.to_thread(read_public,self.game) if self.game else await asyncio.to_thread(read_public)
                 except (HTTPException,OSError,TypeError,ValueError,KeyError,OverflowError,AttributeError):
                     self.value=None
                 self.until=time.monotonic()+15

@@ -8,9 +8,42 @@ from pathlib import Path
 from .model import Fault
 
 
-def steam_builds(root):
+def recipe_matches(root,game):
+    import json
+    from .update_targets import RECIPES
+    # A changed release branch or optional launcher requires a new qualification.
+    recipe=RECIPES[game]
+    p=Path(root)/'GenericModule.kvp'
+    if p.resolve(strict=True)!=p or p.stat().st_size>2**20:
+        return False
+    cfg=dict(line.split('=',1) for line in p.read_text().splitlines() if '=' in line)
+    options=json.loads(cfg['App.AppSettings'])
+    if game=='ark' and options.get('ServerExecutable')!='ArkAscendedServer':
+        return False
+    if game=='zomboid' and (options.get('EnableBeta')!='false' or options.get('BetaBranch')):
+        return False
+    stages=[stage for stage in json.loads(cfg['App.UpdateSources']) if stage['UpdateSource']==4
+            and (not stage.get('UpdateSourceConditionSetting') or
+                 options.get(stage['UpdateSourceConditionSetting'])==stage['UpdateSourceConditionValue'])]
+    if len(stages)!=1:
+        return False
+    stage=stages[0]
+    return (stage['UpdateSourceData']==recipe.app and stage['UpdateSourceVersion'] in (None,'','public')
+            and stage['ForceDownloadPlatform']==(1 if game=='ark' else 0))
+
+
+def steam_builds(root, game='enshrouded'):
     """Read the known Windows dedicated-server manifest without following links."""
-    parts = (Path(root) / 'enshrouded/2278520/steamapps/appmanifest_2278520.acf').parts
+    from .update_targets import RECIPES
+    recipe=RECIPES.get(game)
+    if recipe:
+        try:
+            if not recipe_matches(root,game):return None
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+    directory=recipe.directory if recipe else 'enshrouded'
+    app=recipe.app if recipe else '2278520'
+    parts=(Path(root)/directory/app/'steamapps'/f'appmanifest_{app}.acf').parts
     fd = os.open('/', os.O_DIRECTORY)
     try:
         for part in parts[1:-1]:
@@ -26,25 +59,31 @@ def steam_builds(root):
             after = os.fstat(file)
             if before.st_mtime_ns != after.st_mtime_ns or len(data.encode()) != before.st_size:
                 return None
-        return parse_manifest(data, int(before.st_mtime), int(time.time()))
+        return parse_manifest(data, int(before.st_mtime), int(time.time()),game)
     except (OSError, UnicodeError, ValueError):
         return None
     finally:
         os.close(fd)
 
 
-def parse_manifest(data, modified, now):
+def parse_manifest(data, modified, now, game='enshrouded'):
     # Accept only the ordinary public branch of this specific Windows server depot.
     # Unsupported branch overrides or incomplete installations stay unknown.
-    if re.search(r'"(?:betakey|BetaName|betapassword)"\s*"[^"]+"', data, re.I):
+    from .update_targets import RECIPES
+    recipe=RECIPES.get(game)
+    if any(v.lower() not in ('','public') for v in re.findall(r'"(?:betakey|BetaName)"\s*"([^"]*)"',data,re.I)) or re.search(r'"betapassword"\s*"[^"]+"',data,re.I):
         return None
-    if not re.search(r'"InstalledDepots"\s*\{[^}]*?(?:"[0-9]+"\s*\{[^{}]*\}\s*)*"2278521"\s*\{', data):
+    depot_block=re.search(r'"InstalledDepots"\s*\{((?:\s*"[0-9]+"\s*\{[^{}]*\})+)\s*\}',data)
+    present=set(re.findall(r'"([0-9]+)"\s*\{',depot_block[1])) if depot_block else set()
+    if not set(recipe.depots if recipe else ('2278521',)).issubset(present):
         return None
     def field(key):
         values = re.findall(r'^\s*"' + key + r'"\s*"([0-9]{1,16})"\s*$', data, re.M | re.I)
         return int(values[0]) if len(values) == 1 else None
     app, flags, build, target = (field(k) for k in ('appid', 'StateFlags', 'buildid', 'TargetBuildID'))
-    if app != 2278520 or not build or flags is None or flags & 4 == 0:
+    if app != (int(recipe.app) if recipe else 2278520) or not build or flags is None or flags & 4 == 0:
+        return None
+    if recipe and flags not in (4,6):
         return None
     # File age matters for a pending signal. An unchanged installed ID can be
     # read on demand but says nothing about the newest build on Steam.

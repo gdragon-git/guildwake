@@ -2,16 +2,22 @@
 from dataclasses import asdict
 
 from . import member_site as site
+from . import update_targets as targets
 from .model import Request, Fault
 from .wire import rpc
 
 
-def owner_plan(access):
-    plan = (f'Approve one attempt to install the latest Enshrouded Windows server release on the public branch for {site.title()}. '
+_catalogs = {}
+
+
+def owner_plan(access,game='enshrouded'):
+    software={'ark':'ARK: Survival Ascended Windows','zomboid':'Project Zomboid Linux'}.get(game,'Enshrouded Windows')
+    plan = (f'Approve one attempt to install the latest {software} server release on the public branch for {targets.title(game)}. '
             'A newer release may arrive before AMP downloads it. The game must already be stopped. '
             'The host checks other activity and a matching recovery copy, then runs the configured AMP update. The game stays stopped.')
     if access != 'available':
-        reason = {'permission_required':'The AMP service account needs Update Application for this instance.',
+        reason = {'instance_access_required':'AMP denied the service account access to this game instance.',
+                  'permission_required':'The AMP service account needs Update Application for this instance.',
                   'disabled':'Host mutations are disabled.'}.get(access,'The host update capability could not be verified.')
         return plan+' '+reason
     return plan
@@ -25,7 +31,8 @@ def outcome(state,owner):
                 'joined':'This request was joined to another request for this server.',
                 'uncertain':'The update outcome is unconfirmed. The owner can check it.',
                 'simulated':'Dry run complete. One test receipt was recorded.'}
-    blocked = {'permission_required':'The AMP service account lacks Update Application for this instance.',
+    blocked = {'instance_access_required':'AMP denied access to this game instance.',
+               'permission_required':'The AMP service account lacks Update Application for this instance.',
                'backup_required':'A current, verified recovery copy is required.',
                'busy':'The host could not confirm the maintenance window was clear.',
                'game_active':'The game must be stopped before updating.',
@@ -40,6 +47,9 @@ def controls(client, socket_path, controller_uid, result, is_owner):
     import discord
     view=discord.ui.View(timeout=300)
 
+    game=result.get('game',targets.PRIMARY)
+    context={'game':game,'view':result['job']} if game!=targets.PRIMARY else {}
+
     def button(label,verb,ref=''):
         item=discord.ui.Button(label=label,style=discord.ButtonStyle.secondary)
         async def clicked(interaction):
@@ -53,13 +63,30 @@ def controls(client, socket_path, controller_uid, result, is_owner):
                 return
             await interaction.response.defer(ephemeral=True,thinking=True)
             async def call(action,key):
-                return await rpc(socket_path,{'operation':'members','request':{**asdict(req),'roles':roles},'verb':action,'ref':key},controller_uid)
+                return await rpc(socket_path,{'operation':'members','request':{**asdict(req),'roles':roles},'verb':action,'ref':key,**context},controller_uid)
             try:
+                if verb=='game_view':
+                    from .member_catalog import Catalog
+                    if ref not in _catalogs:
+                        _catalogs[ref]=Catalog(ref)
+                    evidence=await _catalogs[ref].get()
+                    page=await rpc(socket_path,{'operation':verb,'request':{**asdict(req),'roles':roles},
+                                   'game':ref,'catalog':evidence},controller_uid)
+                    owner=req.user==site.owner()
+                    builds=page['member']['builds'] or {}
+                    availability=('A server update is available.' if builds.get('candidate') else
+                                  'The server matches the latest checked release.' if builds.get('catalog_build') else
+                                  'The latest release could not be verified.')
+                    text=f'{targets.title(ref)} | Game state: {page["state"]}. {availability}'
+                    if owner and builds.get('candidate'):
+                        text+=f'\nInstalled {builds["installed"]}. Latest checked {builds["candidate"]}. '+owner_plan(page.get('access'),ref)
+                    await interaction.edit_original_response(content=text,view=controls(client,socket_path,controller_uid,page,owner))
+                    return
                 if verb=='latest_decision':
                     from .member_catalog import Catalog
-                    evidence = await Catalog().get()
+                    evidence = await Catalog(None if game==targets.PRIMARY else game).get()
                     reply = await rpc(socket_path,{'operation':verb,'request':{**asdict(req),'roles':roles},
-                                      'status':result['job'],'ref':ref,'catalog':evidence},controller_uid)
+                                      'status':result['job'],'ref':ref,'catalog':evidence,**({'game':game} if context else {})},controller_uid)
                 else:
                     reply=await call(verb,ref)
                 if reply.get('notify'):
@@ -68,7 +95,7 @@ def controls(client, socket_path, controller_uid, result, is_owner):
                         target=await client.fetch_user(int(site.owner()))
                         if str(target.id)!=site.owner() or target.bot:
                             raise ValueError('owner_destination')
-                        await target.send('A game update was requested. Open /server status in the configured server channel and select **Update requests**.',allowed_mentions=discord.AllowedMentions.none(),nonce=key.replace('-','')[:24])
+                        await target.send(f'An update was requested for {targets.title(game)}. Open /server status, select that server if needed, then **Update requests**.',allowed_mentions=discord.AllowedMentions.none(),nonce=key.replace('-','')[:24])
                     except (discord.Forbidden,discord.NotFound,ValueError):
                         await call('notice_failed',key)
                     except (discord.DiscordException,OSError):
@@ -98,11 +125,11 @@ def controls(client, socket_path, controller_uid, result, is_owner):
             return next_view,'\n'.join(lines)
         row=reply['item']
         dry=row['candidate']=='simulation'
-        lines=[f'{site.title()} | {"Dry run" if dry else "Server update"}',outcome(row['state'],owner)]
+        lines=[f'{targets.title(game)} | {"Dry run" if dry else "Server update"}',outcome(row['state'],owner)]
         if dry:
             lines.append('Approving this dry run records one test receipt. The game stays as it is.')
         elif owner and row['state']=='pending':
-            lines.append(owner_plan(result.get('access')))
+            lines.append(owner_plan(result.get('access'),game))
         if owner and row['notice']!='none':
             notice={'sent':'delivered','failed':'unavailable','attempted':'delivery unconfirmed','uncertain':'delivery unconfirmed'}
             lines.append(f'Owner notification: {notice.get(row["notice"],"unverified")}.')
@@ -124,6 +151,9 @@ def controls(client, socket_path, controller_uid, result, is_owner):
         else:
             view.add_item(button('Review update' if is_owner else 'Request update','request','latest'))
     view.add_item(button('Update requests','list'))
-    if is_owner:
+    if game==targets.PRIMARY:
+        for key, entry in site.update_instances().items():
+            view.add_item(button(entry[0],'game_view',key))
+    if is_owner and game==targets.PRIMARY:
         view.add_item(button('Preview dry run','preview'))
     return view
