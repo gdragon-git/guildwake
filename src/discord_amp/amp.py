@@ -1,4 +1,4 @@
-"""Installed AMP 2.8.0.8 adapter; fixed routes, bearer auth, no raw objects out."""
+"""AMP adapter with fixed routes, bearer authentication, and bounded responses."""
 from .config import current
 import asyncio
 import json
@@ -7,8 +7,8 @@ import urllib.error
 import urllib.request
 from .model import Fault
 
-READ = {("ADSModule", "GetInstanceStatuses"), ("Core", "GetStatus")}
-ALLOWED = READ | {("Core", "UpdateApplication"), ("Core", "CurrentSessionHasPermission"), ("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
+READ = {("ADSModule", "GetInstanceStatuses"), ("Core", "GetStatus"), ("Core", "CurrentSessionHasPermission")}
+ALLOWED = READ | {("Core", "UpdateApplication"), ("Core", "Login"), ("Core", "Logout"), ("Core", "Start"), ("ADSModule", "StartInstance")}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -87,12 +87,13 @@ class Session:
             self.token = ""
             raise Fault("amp_authentication_failed")
 
-    def read(self, module, method):
+    def read(self, module, method, body=None):
         if (module, method) not in READ:
             raise Fault("unsupported_command")
+        body = {} if body is None else body
         self.login()
         try:
-            return self.call(module, method, {})
+            return self.call(module, method, body)
         except Fault as exc:
             if exc.code != "amp_authentication_failed":
                 raise
@@ -100,7 +101,7 @@ class Session:
             # retried, including after an authentication/transport error.
             self.token = ""
             self.login()
-            return self.call(module, method, {})
+            return self.call(module, method, body)
 
 
 class AMP:
@@ -110,20 +111,24 @@ class AMP:
         self.lock = threading.Lock()
         self.extra_sessions = {}
 
+    def _controller_states(self):
+        rows = self.ads.read("ADSModule", "GetInstanceStatuses")
+        expected = {data[0] for data in current().instances.values()}
+        if not isinstance(rows, list) or len(rows) != len(expected):
+            raise Fault("amp_unknown")
+        states = {}
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"InstanceID", "Running"}
+                    or not isinstance(row["InstanceID"], str)
+                    or row["InstanceID"] not in expected or row["InstanceID"] in states
+                    or type(row["Running"]) is not bool):
+                raise Fault("amp_unknown")
+            states[row["InstanceID"]] = row["Running"]
+        return states
+
     def _status(self):
         with self.lock:
-            rows = self.ads.read("ADSModule", "GetInstanceStatuses")
-            expected = {data[0] for data in (current().instances).values()}
-            if not isinstance(rows, list) or len(rows) != len(expected):
-                raise Fault("amp_unknown")
-            states = {}
-            for row in rows:
-                if (not isinstance(row, dict) or set(row) != {"InstanceID", "Running"}
-                        or row["InstanceID"] not in expected or row["InstanceID"] in states
-                        or type(row["Running"]) is not bool):
-                    raise Fault("amp_unknown")
-                states[row["InstanceID"]] = row["Running"]
-            if not states[(current().selected_id)]:
+            if not self._controller_states()[current().selected_id]:
                 self.child.token = ""
                 return {"controller": False, "state": "controller_stopped"}
             status = self.child.read("Core", "GetStatus")
@@ -176,11 +181,26 @@ class AMP:
             state=value.get('State') if isinstance(value,dict) else None
             return {0:'stopped',20:'ready'}.get(state,'unknown') if type(state) is int else 'unknown'
 
+    def application_status(self, game):
+        """Read an enrolled game's current application state for display."""
+        from .game_status import AMP_STATES
+        from .update_targets import PRIMARY, binding
+
+        instance = current().selected_id if game == PRIMARY else binding(game)[1]
+        with self.lock:
+            session = self.update_session(game)
+            if not self._controller_states()[instance]:
+                session.token = ""
+                return "controller_stopped"
+            data = session.read("Core", "GetStatus")
+        state = data.get("State") if isinstance(data, dict) else None
+        return AMP_STATES.get(state, "unverified") if type(state) is int else "unverified"
+
     def update_permission(self, game='enshrouded'):
         with self.lock:
-            session=self.update_session(game)
-            session.login()
-            return session.call('Core','CurrentSessionHasPermission',{'PermissionNode':'Core.AppManagement.UpdateApplication'}) is True
+            session = self.update_session(game)
+            return session.read('Core', 'CurrentSessionHasPermission',
+                                {'PermissionNode': 'Core.AppManagement.UpdateApplication'}) is True
 
     def _update_application(self, permit, game='enshrouded'):
         with self.lock:

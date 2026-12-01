@@ -1,6 +1,8 @@
 import profile_fixture
 """Real discord.py command construction, with no login/sync/Gateway connection."""
+from contextlib import closing
 import unittest
+import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -57,6 +59,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         with patch('discord_amp.bot.rpc',AsyncMock()) as call:
             await self.command().callback(interaction,'gameserver')
             call.assert_not_awaited()
+
+    async def test_named_game_button_uses_amp_status_for_both_roles(self):
+        from discord_amp import member_requests, member_ui, services
+        from discord_amp.store import Store
+        from tempfile import TemporaryDirectory
+
+        binding = {"ark": ("Example ARK", str(uuid.UUID(int=1)), "/fixture/ark")}
+        parent = {"job": str(uuid.uuid4())}
+        with TemporaryDirectory() as path, closing(Store(path)) as store:
+            member_requests.setup(store)
+            control = SimpleNamespace(store=store, broker=SimpleNamespace(path="fixture", token="fixture"))
+
+            async def dispatch(socket_path, message, uid):
+                return await services.controller_handler(control, message)
+
+            for owner, state, label in ((False, "ready", "running"), (True, "stopped", "stopped")):
+                interaction = self.interaction(OWNER if owner else "123456789123456789", () if owner else (ROLE,))
+                interaction.id += int(owner)
+                response = {"game": "ark", "state": state, "state_at": int(time.time()), "builds": None}
+                api = AsyncMock(return_value=response | ({"access": "permission_required"} if owner else {}))
+                with (patch("discord_amp.member_site.update_instances", return_value=binding),
+                      patch("discord_amp.member_ui.rpc", side_effect=dispatch),
+                      patch("discord_amp.target_views.http_request", api),
+                      patch("discord_amp.member_catalog.Catalog.get", AsyncMock(return_value=None))):
+                    view = member_ui.controls(self.client, "fixture", 123, parent, owner)
+                    button = next(item for item in view.children if item.label == "Example ARK")
+                    await button.callback(interaction)
+                api.assert_awaited_once_with("fixture", "fixture", "/v2/game-facts", {"game": "ark", "access": owner})
+                interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+                result = interaction.edit_original_response.call_args.kwargs
+                self.assertIn(f"AMP reports the game {label}.", result["content"])
+                self.assertIn("Update requests", [item.label for item in result["view"].children])
 
 
 if __name__=='__main__': unittest.main()
