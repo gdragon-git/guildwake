@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from .model import Request, Fault
 from .wire import rpc
+from . import member_evidence, member_site, member_ui
 
 MESSAGES = {
     'ready': 'Enshrouded is ready (AMP and LAN query checked for start jobs).',
@@ -48,6 +49,8 @@ def build_client(token, socket_path, controller_uid):
             await self.tree.sync(guild=discord.Object(id=int((current().guild))))
 
     client = Client()
+    from .member_catalog import Catalog
+    catalog = Catalog()
 
     async def dispatch(interaction, action, target):
         roles = tuple(str(role.id) for role in interaction.user.roles) if isinstance(interaction.user, discord.Member) else ()
@@ -66,20 +69,33 @@ def build_client(token, socket_path, controller_uid):
             job = result['job']
             if action != 'status':
                 for _ in range(168):  # <=14 minutes, inside Discord's 15-minute token lifetime
-                    await interaction.edit_original_response(content=f"Job {job}: {MESSAGES.get(result['code'], 'Request in progress.')}")
+                    await interaction.edit_original_response(content=f"Job {job}: Checking the recorded outcome.")
                     await asyncio.sleep(5)
                     result = await rpc(socket_path, {'operation': 'progress', 'request': message['request'], 'job': job}, controller_uid)
                     if result['terminal']:
                         break
-            # A status-only ready result has not done the combined A2S check.
             if action == 'status':
-                if result.get('status', {}).get('amp_available') is True:
-                    text = f"Host: reachable through the broker. Authenticated AMP: available. Enshrouded: {result['code']}. A player join is not verified."
-                else:
-                    text = 'Host: unverified. Authenticated AMP: unverified. Enshrouded: unknown. This check does not wake the host.'
+                sample=result.get('member')
+                if member_site.use_catalog() and sample and sample['builds']:
+                    comparison=await catalog.get()
+                    if comparison is not None:
+                        try:
+                            reply=await rpc(socket_path, {'operation':'member_catalog','request':message['request'],'catalog':comparison},controller_uid)
+                            result['member']={**sample,'builds':reply['builds']}
+                        except Fault:
+                            pass
+                text = member_evidence.describe(result, member_site.title(), member_site.sibling_title())
+                view = member_ui.controls(client,socket_path,controller_uid,result,req.user==member_site.owner())
+                await interaction.edit_original_response(content=f'{text}\nJob {job}',view=view)
             else:
-                text = MESSAGES.get(result['code'], 'Request finished. Check the job record.')
-            await interaction.edit_original_response(content=f'Job {job}: {text}')
+                code = result['code']
+                if result.get('state')=='unknown':
+                    text = MESSAGES['unknown']
+                elif result.get('state')=='blocked' and code=='guard_busy':
+                    text = f'{member_site.title()} was not started. The host guard detected other game activity. Connected players are unverified.'
+                else:
+                    text = MESSAGES.get(code, 'Request finished. Check the job record.')
+                await interaction.edit_original_response(content=f'Job {job}: {text}')
         except Exception as exc:
             code = exc.code if isinstance(exc, Fault) else 'unknown'
             await interaction.edit_original_response(content=MESSAGES.get(code, 'Request failed. No action will be replayed.'))

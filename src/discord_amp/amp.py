@@ -120,6 +120,19 @@ class AMP:
                 raise Fault("amp_unknown")
             return {"controller": True, "state": {0: "stopped", 5: "starting", 7: "starting", 10: "starting", 20: "ready", 30: "starting"}.get(state, "unknown")}
 
+    def member_metric(self):
+        with self.lock:
+            data = self.child.read('Core','GetStatus')
+            if not isinstance(data,dict) or type(data.get('State')) is not int:
+                return 'unknown',None
+            state = {20:'ready',0:'stopped'}.get(data['State'],'unknown')
+            users = (data.get('Metrics') or {}).get('Active Users') or {}
+            value, capacity = users.get('RawValue'), users.get('MaxValue')
+            if (state != 'ready' or type(value) is not int or type(capacity) is not int
+                    or not 0 <= value <= capacity <= 10000):
+                return state,None
+            return state,value
+
     async def status(self):
         return await asyncio.to_thread(self._status)
 

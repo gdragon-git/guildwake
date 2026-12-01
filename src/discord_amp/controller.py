@@ -1,6 +1,7 @@
 """Rasp job orchestration: only explicit jobs wake; no action replay on recovery."""
 import asyncio
 import time
+from . import member_requests
 from .model import Fault, StartBlocked
 
 STATUS_TIMEOUT = 6  # Whole status request, including lock wait; RPC budget is 10s.
@@ -14,10 +15,14 @@ class Controller:
         self.lock = asyncio.Lock()
         self.running = None
         self.status_times = {}
+        self.member_sample = None
+        self.member_status = None
+        self.member_until = 0
         self.tasks = set()
         self.failure = None
 
     async def recover(self):
+        member_requests.setup(self.store)
         # Reads have no uncertain game effect. Clear interrupted/legacy unknown
         # status records without contacting the host or touching mutation holds.
         for job in self.store.interrupted_statuses():
@@ -102,7 +107,22 @@ class Controller:
                     self.status_times[request.user] = self.now()
                     job = self.store.create(request.id, "status", request.user)
                     try:
-                        result = await self.broker.status()
+                        cached = self.member_status is not None and self.now() < self.member_until
+                        if cached:
+                            result = self.member_status
+                        else:
+                            result = await self.broker.status()
+                            self.member_sample = None
+                            if hasattr(self.broker, 'member'):
+                                stamp = int(time.time())
+                                try:
+                                    async with asyncio.timeout(2.5):
+                                        sample, lan = await asyncio.gather(self.broker.member(), self.query() if result['state']=='ready' else asyncio.sleep(0,result=False))
+                                    self.member_sample = {**sample, 'lan':lan, 'at':min(stamp,sample['at'])}
+                                except (Fault,OSError,TimeoutError):
+                                    pass
+                                self.member_status = result
+                                self.member_until = self.now() + 2
                         code = result["state"]
                     except asyncio.CancelledError:
                         # Outer RPC/client shutdown cancellation is not an
@@ -115,7 +135,7 @@ class Controller:
                     except Exception:
                         return self._finish_status(job, "failed", "unknown")
                     response = self._finish_status(job, "complete", code)
-                    return {**response, "status": result}
+                    return {**response, "status": result, "member": self.member_sample}
         except TimeoutError:
             if job is not None:
                 return {"job": job["id"], "code": "broker_unavailable"}
@@ -130,7 +150,7 @@ class Controller:
         if not job:
             raise Fault("invalid_request")
         # Authorized members may attach to the single shared host job.
-        return {"job": job["id"], "code": job["code"], "terminal": job["state"] in {"complete", "blocked", "failed", "unknown"}}
+        return {"job": job["id"], "code": job["code"], "state": job["state"], "terminal": job["state"] in {"complete", "blocked", "failed", "unknown"}}
 
     async def _run(self, job):
         attempted = False
